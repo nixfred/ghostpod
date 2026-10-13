@@ -14,3 +14,11 @@
     }
     reverse_proxy orchestrator:8080
 }
+
+# Bare http://<hostname> must not redirect to https://<hostname>/ — no valid
+# cert can ever exist for the short MagicDNS name, so that handshake hangs.
+# Send plain-HTTP visitors straight to the FQDN, which has a real Tailscale cert.
+:80 {
+    bind tailscale/{$TS_HOSTNAME}
+    redir https://{$TS_HOSTNAME}.{$TS_TAILNET}{uri} permanent
+}
