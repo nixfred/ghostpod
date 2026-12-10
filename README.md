@@ -64,9 +64,13 @@ TS_AUTHKEY=tskey-auth-...
 
 # the name Caddy registers as on your tailnet — does not need to pre-exist
 TS_HOSTNAME=ghostpod
+
+# optional: your tailnet MagicDNS suffix (e.g. tailnet-example.ts.net)
+# when set, http://<TS_HOSTNAME> redirects straight to https://<TS_HOSTNAME>.<TS_TAILNET>
+TS_TAILNET=
 ```
 
-Hit it at the full tailnet hostname: `https://ghostpod.<your-tailnet>.ts.net`.
+Hit it at the full tailnet hostname: `https://ghostpod.<your-tailnet>.ts.net` (or `http://ghostpod` when `TS_TAILNET` is set).
 
 Use the FQDN, not the short MagicDNS name. Tailscale's auto-issued cert covers `<TS_HOSTNAME>.<tailnet>.ts.net` only, so `https://ghostpod/` will trip a browser cert mismatch (`NET::ERR_CERT_COMMON_NAME_INVALID`) — the SNI the browser sends (`ghostpod`) doesn't match the cert's SAN.
 

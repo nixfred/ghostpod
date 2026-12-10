@@ -2,13 +2,19 @@ FROM tsl0922/ttyd:latest
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     bash \
+    bash-completion \
     curl \
     wget \
     git \
     vim \
+    nano \
     jq \
     tmux \
     sudo \
+    rsync \
+    tree \
+    file \
+    openssl \
     # networking
     openssh-client \
     iproute2 \
@@ -30,6 +36,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # Session user — non-root, with passwordless sudo for ergonomics
 RUN useradd -m -s /bin/bash pi \
+    && mkdir -p /home/pi/.local/bin \
+    && chown -R pi:pi /home/pi/.local \
     && echo 'pi ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/pi \
     && chmod 440 /etc/sudoers.d/pi
 

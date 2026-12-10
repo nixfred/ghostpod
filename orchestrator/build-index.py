@@ -4,189 +4,252 @@ Build a self-contained index.html at Docker build time.
 Starts ttyd briefly, fetches its built-in HTML (which has CSS/JS inlined),
 then injects a mobile toolbar with control key shortcuts and clipboard support.
 """
-import subprocess, time, urllib.request
+import os
+import re
+import subprocess
+import time
+import urllib.request
 
 proc = subprocess.Popen(
-    ['ttyd', '--port', '19999', 'true'],
-    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    ["ttyd", "--port", "19999", "true"],
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
 )
-time.sleep(2)
 
+html = None
+deadline = time.monotonic() + 10.0
 try:
-    html = urllib.request.urlopen('http://127.0.0.1:19999/').read().decode()
+    while time.monotonic() < deadline:
+        try:
+            with urllib.request.urlopen("http://127.0.0.1:19999/", timeout=1.0) as resp:
+                html = resp.read().decode("utf-8")
+                break
+        except Exception:
+            time.sleep(0.1)
+    if html is None:
+        raise RuntimeError("Timed out waiting for ttyd on 127.0.0.1:19999")
 finally:
     proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=5)
 
 toolbar_css = (
-    ':root{--toolbar-h:44px}'
-    '@media(pointer:coarse){:root{--toolbar-h:56px}}'
-    '#terminal-container{height:calc(100% - var(--toolbar-h)) !important}'
-    '#toolbar{position:fixed;bottom:0;left:0;right:0;z-index:9999;height:var(--toolbar-h);display:flex;'
-    'align-items:center;gap:4px;padding:0 6px;background:#181825;border-top:1px solid #313244;box-sizing:border-box}'
-    '#toolbar button{background:#313244;color:#cdd6f4;border:none;padding:6px 10px;'
-    'border-radius:4px;cursor:pointer;font-size:12px;font-family:monospace;font-weight:600;flex:1;white-space:nowrap}'
-    '@media(pointer:coarse){#toolbar button{font-size:14px;border-radius:6px}}'
-    '#toolbar button:active{background:#45475a}'
-    '#toolbar button.accent,#toolbar button.active{background:#89b4fa;color:#1e1e2e}'
+    ":root{--toolbar-h:44px;--safe-b:env(safe-area-inset-bottom,0px);--app-h:100%;--kb-offset:0px}"
+    "@media(pointer:coarse){:root{--toolbar-h:56px}}"
+    "html,body{height:100%;margin:0;padding:0;overflow:hidden;background:#1e1e2e}"
+    "#terminal-container{height:calc(var(--app-h) - var(--toolbar-h) - var(--safe-b)) !important}"
+    "#toolbar{position:fixed;bottom:var(--kb-offset);left:0;right:0;z-index:9999;"
+    "height:calc(var(--toolbar-h) + var(--safe-b));display:flex;align-items:center;"
+    "gap:4px;padding:0 6px var(--safe-b);background:#181825;border-top:1px solid #313244;"
+    "box-sizing:border-box;touch-action:manipulation}"
+    "#toolbar button{background:#313244;color:#cdd6f4;border:none;padding:6px 10px;"
+    "border-radius:4px;cursor:pointer;font-size:12px;font-family:monospace;font-weight:600;"
+    "flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:clip}"
+    "@media(pointer:coarse){#toolbar button{font-size:13px;padding:8px 2px;border-radius:6px}}"
+    "#toolbar button:active{background:#45475a}"
+    "#toolbar button.accent,#toolbar button.active{background:#89b4fa;color:#1e1e2e}"
     # Sel button only shown on touch devices
-    '#sel-btn{display:none}'
-    '@media(pointer:coarse){#sel-btn{display:block}}'
+    "#sel-btn{display:none}"
+    "@media(pointer:coarse){#sel-btn{display:block}}"
 )
 
 toolbar_html = (
-    '<div id="toolbar">'
-    '<button id="ctrl-btn" onclick="toggleCtrl()">Ctrl</button>'
-    '<button onclick="sendKey(\'\\x1b\')">Esc</button>'
-    '<button onclick="sendKey(\'\\x09\')">Tab</button>'
-    '<button onclick="sendKey(\'\\x1b[A\')">↑</button>'
-    '<button onclick="sendKey(\'\\x1b[B\')">↓</button>'
-    '<button onclick="sendKey(\'\\x1b[D\')">←</button>'
-    '<button onclick="sendKey(\'\\x1b[C\')">→</button>'
-    '<button id="sel-btn" onclick="toggleSel()">Sel</button>'
-    '<button onclick="sendKey(\'\\x1bc\')" title="Reset terminal state">Rst</button>'
-    '</div>'
+    '<div id="toolbar" onmousedown="event.preventDefault()">'
+    '<button id="ctrl-btn" type="button" onclick="toggleCtrl()">Ctrl</button>'
+    '<button type="button" onclick="sendKey(\'\\x1b\')">Esc</button>'
+    '<button type="button" onclick="sendKey(\'\\x09\')">Tab</button>'
+    '<button type="button" onclick="sendKey(\'\\x1b[A\')">↑</button>'
+    '<button type="button" onclick="sendKey(\'\\x1b[B\')">↓</button>'
+    '<button type="button" onclick="sendKey(\'\\x1b[D\')">←</button>'
+    '<button type="button" onclick="sendKey(\'\\x1b[C\')">→</button>'
+    '<button id="sel-btn" type="button" onclick="toggleSel()">Sel</button>'
+    '<button type="button" onclick="resetTerm()" title="Reset and redraw terminal">Rst</button>'
+    "</div>"
 )
 
 toolbar_js = (
-    '<script>'
+    "<script>"
 
     # Send raw control sequences to PTY
-    'function sendKey(s){'
-    'if(window.term){window.term._core.coreService.triggerDataEvent(s);window.term.focus()}'
-    '}'
+    "function sendKey(s){"
+    "if(window.term){window.term._core.coreService.triggerDataEvent(s);window.term.focus()}"
+    "}"
+
+    # Reset xterm.js state, refit viewport, and send Ctrl-L to trigger a shell/tmux redraw
+    "function resetTerm(){"
+    "if(!window.term)return;"
+    "window.term.reset();"
+    "if(window.term.fit)window.term.fit();"
+    "window.term._core.coreService.triggerDataEvent('\\x0c');"
+    "window.term.focus()"
+    "}"
 
     # Sticky Ctrl modifier — tap Ctrl (turns blue), then tap any key to send Ctrl+key
-    'var _ctrlPending=false;'
-    'function toggleCtrl(){'
-    '_ctrlPending=!_ctrlPending;'
+    "var _ctrlPending=false;"
+    "function toggleCtrl(){"
+    "_ctrlPending=!_ctrlPending;"
     'document.getElementById("ctrl-btn").classList.toggle("active",_ctrlPending);'
-    'if(window.term)window.term.focus()'
-    '}'
+    "if(window.term)window.term.focus()"
+    "}"
+    "function _ctrlByte(ch){"
+    "if(!ch||ch.length!==1)return 0;"
+    "var u=ch.toUpperCase().charCodeAt(0);"
+    "if(u>=65&&u<=90)return u-64;"
+    'var extra={"[":27,"\\\\":28,"]":29,"^":30,"_":31};'
+    "return extra[ch]||0"
+    "}"
+    "function _consumeCtrl(ch,e){"
+    "var code=_ctrlByte(ch);"
+    "if(!code)return false;"
+    "_ctrlPending=false;"
+    'document.getElementById("ctrl-btn").classList.remove("active");'
+    "e.preventDefault();e.stopImmediatePropagation();"
+    "if(window.term)window.term._core.coreService.triggerDataEvent(String.fromCharCode(code));"
+    "return true"
+    "}"
 
-    # Desktop clipboard: synchronous write via textarea (execCommand).
-    # Works on desktop from click/keydown handlers. Does NOT work on iOS.
-    'function _clipWrite(s){'
+    # Desktop clipboard fallback via temporary textarea
+    "function _clipWrite(s){"
+    'if(navigator.clipboard&&navigator.clipboard.writeText){'
+    "navigator.clipboard.writeText(s).catch(function(){_clipExecCopy(s)});"
+    "return"
+    "}"
+    "_clipExecCopy(s)"
+    "}"
+    "function _clipExecCopy(s){"
     'var ta=document.createElement("textarea");'
     'ta.value=s;ta.style.cssText="position:fixed;top:0;left:0;opacity:0;pointer-events:none";'
-    'document.body.appendChild(ta);ta.focus();ta.select();'
+    "document.body.appendChild(ta);ta.focus();ta.select();"
     'document.execCommand("copy");document.body.removeChild(ta)'
-    '}'
+    "}"
 
     # Mobile selection mode — uses term.select(col, row, length) driven by touch
-    # events since xterm.js has no native touch selection (open issue since 2022).
-    # Converts pixel coordinates to terminal cell coordinates via the render service.
+    # events since xterm.js has no native touch selection.
     # navigator.clipboard.writeText() is used on touchend (valid iOS user gesture).
-    'var _selMode=false,_selStart=null;'
-    'function toggleSel(){'
-    '_selMode=!_selMode;'
+    "var _selMode=false,_selStart=null;"
+    "function toggleSel(){"
+    "_selMode=!_selMode;"
     'document.getElementById("sel-btn").classList.toggle("active",_selMode);'
-    'if(!_selMode&&window.term)window.term.clearSelection();'
-    'if(window.term)window.term.focus()'
-    '}'
+    "if(!_selMode&&window.term)window.term.clearSelection();"
+    "if(window.term)window.term.focus()"
+    "}"
 
-    # Convert a Touch to terminal {col, row}.
-    # Cell size is derived from the terminal screen element dimensions divided by
-    # cols/rows — this is renderer-agnostic and correct on retina displays because
-    # getBoundingClientRect() and touch.clientX/Y are both in CSS pixels.
-    'function _getCell(touch){'
+    # Convert a Touch to terminal {col, row}
+    "function _getCell(touch){"
     'var el=document.querySelector(".xterm-screen");'
-    'if(!el||!window.term)return null;'
-    'var r=el.getBoundingClientRect();'
-    'var cw=r.width/window.term.cols;'
-    'var ch=r.height/window.term.rows;'
-    'var col=Math.floor((touch.clientX-r.left)/cw);'
-    'var row=Math.floor((touch.clientY-r.top)/ch)+window.term.buffer.active.viewportY;'
-    'return{col:Math.max(0,Math.min(col,window.term.cols-1)),row:Math.max(0,row)}'
-    '}'
+    "if(!el||!window.term)return null;"
+    "var r=el.getBoundingClientRect();"
+    "var cw=r.width/window.term.cols;"
+    "var ch=r.height/window.term.rows;"
+    "var col=Math.floor((touch.clientX-r.left)/cw);"
+    "var row=Math.floor((touch.clientY-r.top)/ch)+window.term.buffer.active.viewportY;"
+    "return{col:Math.max(0,Math.min(col,window.term.cols-1)),row:Math.max(0,row)}"
+    "}"
 
     'document.addEventListener("touchstart",function(e){'
-    'if(!_selMode)return;'
+    "if(!_selMode)return;"
     'if(e.target.closest("#toolbar"))return;'
-    'e.preventDefault();'
-    '_selStart=_getCell(e.touches[0])'
-    '},{passive:false});'
+    "e.preventDefault();"
+    "_selStart=_getCell(e.touches[0])"
+    "},{passive:false});"
 
     'document.addEventListener("touchmove",function(e){'
-    'if(!_selMode||!_selStart||!window.term)return;'
+    "if(!_selMode||!_selStart||!window.term)return;"
     'if(e.target.closest("#toolbar"))return;'
-    'e.preventDefault();'
-    'var cur=_getCell(e.touches[0]);'
-    'if(!cur)return;'
-    'var s0=_selStart.row*window.term.cols+_selStart.col;'
-    'var s1=cur.row*window.term.cols+cur.col;'
-    'if(s1>=s0)window.term.select(_selStart.col,_selStart.row,s1-s0+1);'
-    'else window.term.select(cur.col,cur.row,s0-s1+1)'
-    '},{passive:false});'
+    "e.preventDefault();"
+    "var cur=_getCell(e.touches[0]);"
+    "if(!cur)return;"
+    "var s0=_selStart.row*window.term.cols+_selStart.col;"
+    "var s1=cur.row*window.term.cols+cur.col;"
+    "if(s1>=s0)window.term.select(_selStart.col,_selStart.row,s1-s0+1);"
+    "else window.term.select(cur.col,cur.row,s0-s1+1)"
+    "},{passive:false});"
 
-    # touchend: copy via navigator.clipboard (valid iOS user gesture).
-    # Stays in Sel mode so user can drag again without re-tapping the button.
-    # Flash the Sel button green briefly to confirm the copy.
+    # touchend: copy via navigator.clipboard (valid iOS user gesture)
     'document.addEventListener("touchend",function(){'
-    'if(!_selMode||!window.term)return;'
-    '_selStart=null;'
-    'var text=window.term.getSelection();'
-    'if(!text)return;'
+    "if(!_selMode||!window.term)return;"
+    "_selStart=null;"
+    "var text=window.term.getSelection();"
+    "if(!text)return;"
     'navigator.clipboard.writeText(text).catch(function(e){console.error("copy:",e)});'
     'var b=document.getElementById("sel-btn");'
     'b.style.background="#a6e3a1";b.style.color="#1e1e2e";'
     'setTimeout(function(){b.style.background="";b.style.color="";},600)'
-    '});'
+    "});"
 
-    # Sticky Ctrl: intercept at document capture phase before xterm.js sees it
+    # Sticky Ctrl: intercept physical keys on keydown AND mobile soft keyboards on beforeinput
     'document.addEventListener("keydown",function(e){'
-    'if(!_ctrlPending)return;'
-    'if(e.key.length!==1)return;'
-    '_ctrlPending=false;'
-    'document.getElementById("ctrl-btn").classList.remove("active");'
-    'var code=e.key.toUpperCase().charCodeAt(0)-64;'
-    'if(code>=1&&code<=26){'
-    'e.preventDefault();e.stopImmediatePropagation();'
-    'if(window.term)window.term._core.coreService.triggerDataEvent(String.fromCharCode(code))'
-    '}'
-    '},true);'
+    "if(!_ctrlPending)return;"
+    "if(e.key.length!==1)return;"
+    "_consumeCtrl(e.key,e)"
+    "},true);"
 
-    # Cmd+C: copy xterm.js selection to clipboard (desktop).
-    # Polls until window.term is ready.
-    'var _tw=setInterval(function(){'
-    'if(window.term){'
-    'clearInterval(_tw);'
-    'window.term.attachCustomKeyEventHandler(function(e){'
+    'document.addEventListener("beforeinput",function(e){'
+    "if(!_ctrlPending)return;"
+    "if(!e.data||e.data.length!==1)return;"
+    "_consumeCtrl(e.data,e)"
+    "},true);"
+
+    # Cmd+C: copy xterm.js selection to clipboard (desktop)
+    "var _tw=setInterval(function(){"
+    "if(window.term){"
+    "clearInterval(_tw);"
+    "window.term.attachCustomKeyEventHandler(function(e){"
     'if(e.type==="keydown"&&e.metaKey&&(e.key==="c"||e.key==="C")){'
-    'var s=window.term.getSelection();'
-    'if(s){_clipWrite(s);window.term.clearSelection();return false}'
-    '}'
-    'return true'
-    '})'
-    '}'
-    '},200);'
+    "var s=window.term.getSelection();"
+    "if(s){_clipWrite(s);window.term.clearSelection();return false}"
+    "}"
+    "return true"
+    "})"
+    "}"
+    "},200);"
 
-    # Reposition toolbar above the soft keyboard on iOS using visualViewport API
-    'if(window.visualViewport){'
-    'function _reposition(){'
-    'var vvh=window.visualViewport.height;'
-    'var offset=window.innerHeight-window.visualViewport.offsetTop-vvh;'
-    'var tb=document.getElementById("toolbar");'
-    'var tc=document.getElementById("terminal-container");'
-    'var th=parseInt(getComputedStyle(document.documentElement).getPropertyValue("--toolbar-h"))||44;'
-    'if(tb)tb.style.bottom=offset+"px";'
-    'if(tc)tc.style.height=(vvh-th)+"px";'
-    'setTimeout(function(){if(window.term&&window.term.fit)window.term.fit()},50);'
-    '}'
+    # Keep toolbar and terminal sized cleanly above the soft keyboard on iOS via CSS vars
+    "if(window.visualViewport){"
+    "var _fitTimer=null;"
+    "function _reposition(){"
+    "var vvh=window.visualViewport.height;"
+    "var offset=Math.max(0,window.innerHeight-window.visualViewport.offsetTop-vvh);"
+    "var root=document.documentElement.style;"
+    'root.setProperty("--app-h",vvh+"px");'
+    'root.setProperty("--kb-offset",offset+"px");'
+    'if(offset>20)root.setProperty("--safe-b","0px");'
+    'else root.removeProperty("--safe-b");'
+    "clearTimeout(_fitTimer);"
+    "_fitTimer=setTimeout(function(){if(window.term&&window.term.fit)window.term.fit()},60);"
+    "}"
     'window.visualViewport.addEventListener("resize",_reposition);'
     'window.visualViewport.addEventListener("scroll",_reposition);'
-    '}'
+    'window.addEventListener("orientationchange",function(){setTimeout(_reposition,150)});'
+    'window.addEventListener("load",_reposition);'
+    "}"
 
-    '</script>'
+    "</script>"
 )
 
-viewport = '<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">'
-html = html.replace('<meta charset="UTF-8">', '<meta charset="UTF-8">' + viewport, 1)
-html = html.replace('</style>', toolbar_css + '</style>', 1)
-html = html.replace('</body>', toolbar_html + toolbar_js + '</body>')
+viewport = (
+    '<meta name="viewport" '
+    'content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">'
+)
+if re.search(r'<meta\s+name="viewport"[^>]*>', html, re.IGNORECASE):
+    html = re.sub(r'<meta\s+name="viewport"[^>]*>', viewport, html, count=1, flags=re.IGNORECASE)
+else:
+    html = html.replace('<meta charset="UTF-8">', '<meta charset="UTF-8">' + viewport, 1)
 
-import os
-os.makedirs('/opt/ttyd', exist_ok=True)
-with open('/opt/ttyd/index.html', 'w') as f:
+html = re.sub(r"<title>.*?</title>", "<title>ghostpod</title>", html, count=1, flags=re.IGNORECASE)
+
+apple_icon = '<link rel="apple-touch-icon" href="/apple-touch-icon.png">'
+if "apple-touch-icon" not in html:
+    html = html.replace("</head>", apple_icon + "</head>", 1)
+
+html = html.replace("</style>", toolbar_css + "</style>", 1)
+html = html.replace("</body>", toolbar_html + toolbar_js + "</body>", 1)
+
+os.makedirs("/opt/ttyd", exist_ok=True)
+with open("/opt/ttyd/index.html", "w", encoding="utf-8") as f:
     f.write(html)
 
-print(f'Built /opt/ttyd/index.html ({len(html):,} bytes)')
+print(f"Built /opt/ttyd/index.html ({len(html):,} bytes)")

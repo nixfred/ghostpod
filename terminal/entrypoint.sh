@@ -2,10 +2,13 @@
 set -e
 
 mkdir -p /home/pi/.local/bin
+chown -R pi:pi /home/pi/.local
 
 # Copy host SSH keys with correct ownership/permissions for pi
 if [ -d /tmp/.host-ssh ]; then
+    rm -rf /home/pi/.ssh
     mkdir -p /home/pi/.ssh
+    chmod 700 /home/pi/.ssh
     # Everything in the directory is copied, not a fixed filename list: a host
     # that needs more than one identity (an RSA key for older boxes alongside
     # ed25519) would otherwise have the extra keys silently dropped.
@@ -38,7 +41,7 @@ if [ -n "$GHOSTPOD_PERSIST" ]; then
       --port 7681 \
       --writable \
       -t rendererType=dom \
-      su - pi -c 'exec tmux new-session -A -s main'
+      su - pi -c 'export GHOSTPOD_PERSIST=1; exec tmux new-session -A -s main'
 else
     exec ttyd \
       --once \

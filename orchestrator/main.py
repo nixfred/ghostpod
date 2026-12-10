@@ -1,15 +1,16 @@
 """
-Orchestrator: per-session ephemeral terminal containers.
+Orchestrator: per-session terminal containers (ephemeral or persistent).
 
 Flow for each browser connection:
-  1. Browser loads GET / → redirected to /login if not authenticated
-  2. User submits login form → POST /login verifies credentials, sets
+  1. Browser loads GET / -> redirected to /login if not authenticated
+  2. User submits login form -> POST /login verifies credentials, sets
      a signed session cookie, redirects to /
-  3. Browser JS calls GET /token → returns empty token (no ttyd auth)
+  3. Browser JS calls GET /token -> returns empty token (no ttyd auth)
   4. Browser JS opens WebSocket at /ws
-  5. Orchestrator spawns a fresh session container
+  5. Orchestrator spawns (or reattaches to) a session container
   6. Bidirectionally proxies WebSocket frames between browser and container
-  7. On disconnect (either side), stops and removes the container
+  7. On disconnect (either side), stops/removes ephemeral containers or holds
+     persistent containers until idle timeout
 """
 
 import asyncio
@@ -21,8 +22,10 @@ import logging
 import os
 import random
 import secrets
+import struct
 import time
 import uuid
+import zlib
 
 import aiohttp
 from aiohttp import web
@@ -36,10 +39,10 @@ logging.basicConfig(
 )
 log = logging.getLogger(__name__)
 
-SESSION_IMAGE  = os.getenv("SESSION_IMAGE",  "ghostpod-session:latest")
+SESSION_IMAGE   = os.getenv("SESSION_IMAGE",   "ghostpod-session:latest")
 SESSION_NETWORK = os.getenv("SESSION_NETWORK", "ghostpod-sessions")
-TTYD_PORT      = 7681
-STATIC_DIR     = os.path.join(os.path.dirname(__file__), "static")
+TTYD_PORT       = 7681
+STATIC_DIR      = os.path.join(os.path.dirname(__file__), "static")
 
 SSH_KEYS_HOST_DIR = os.getenv("SSH_KEYS_HOST_DIR", "").strip()
 
@@ -50,14 +53,17 @@ SSH_KEYS_HOST_DIR = os.getenv("SSH_KEYS_HOST_DIR", "").strip()
 # every time you glance at another app.
 PERSIST_SESSIONS = os.getenv("PERSIST_SESSIONS", "").strip().lower() in ("1", "true", "yes")
 # How long a disconnected session is held before it is reaped, in seconds.
-SESSION_IDLE_TIMEOUT = int(os.getenv("SESSION_IDLE_TIMEOUT", "14400"))  # 4 hours
+SESSION_IDLE_TIMEOUT = int(os.getenv("SESSION_IDLE_TIMEOUT") or "14400")  # 4 hours
 PERSIST_COOKIE = "gp_persist"
-REAP_INTERVAL = 60
+REAP_INTERVAL  = 60
+WS_HEARTBEAT   = 30.0
 
-# container name -> unix time it was last disconnected; names currently proxied
-# are in _active and are never reaped while a client is attached.
+# container name -> unix time it was last disconnected; _active_counts tracks how
+# many live WebSocket connections are currently attached so overlapping mobile
+# reconnects cannot prematurely clear active status or race container creation.
 _last_seen: dict[str, float] = {}
-_active: set[str] = set()
+_active_counts: dict[str, int] = {}
+_session_locks: dict[str, asyncio.Lock] = {}
 
 ADMIN_USER          = os.getenv("ADMIN_USER", "")
 ADMIN_PASSWORD_HASH = os.getenv("ADMIN_PASSWORD_HASH", "")
@@ -70,7 +76,82 @@ if not _raw_secret:
     log.warning("SECRET_KEY not set — sessions will not survive restarts")
 SECRET_KEY = _raw_secret
 
-docker_client = docker.from_env()
+docker_client = None
+
+
+def _get_docker_client():
+    global docker_client
+    if docker_client is None:
+        docker_client = docker.from_env()
+    return docker_client
+
+
+def _lock_for(name: str) -> asyncio.Lock:
+    lock = _session_locks.get(name)
+    if lock is None:
+        lock = asyncio.Lock()
+        _session_locks[name] = lock
+    return lock
+
+
+# ── Minimal embedded PNG icon (eliminates iOS/browser 404 log spam) ────────────
+
+def _build_icon_png(size: int = 180) -> bytes:
+    """Generate a dark Catppuccin Mocha terminal PNG icon with a `>_` glyph."""
+    bg = (30, 30, 46)       # #1e1e2e
+    border = (49, 50, 68)   # #313244
+    fg = (137, 180, 250)    # #89b4fa
+    accent = (203, 166, 247)  # #cba6f7
+
+    # 9x9 bitmap for ">_" prompt centered in the icon
+    glyph = [
+        "100000000",
+        "010000000",
+        "001000000",
+        "010000000",
+        "100002222",
+    ]
+    gh, gw = len(glyph), len(glyph[0])
+    scale = max(1, size // 14)
+    ox = (size - gw * scale) // 2
+    oy = (size - gh * scale) // 2
+    pad = max(2, size // 24)
+
+    rows = []
+    for y in range(size):
+        row = bytearray([0])  # filter byte = None
+        for x in range(size):
+            if x < pad or x >= size - pad or y < pad or y >= size - pad:
+                c = border
+            else:
+                gx = (x - ox) // scale
+                gy = (y - oy) // scale
+                if ox <= x < ox + gw * scale and oy <= y < oy + gh * scale:
+                    ch = glyph[gy][gx]
+                    c = fg if ch == "1" else (accent if ch == "2" else bg)
+                else:
+                    c = bg
+            row.extend(c)
+        rows.append(bytes(row))
+
+    raw = b"".join(rows)
+
+    def _chunk(tag: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", size, size, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _chunk(b"IHDR", ihdr)
+        + _chunk(b"IDAT", zlib.compress(raw, level=9))
+        + _chunk(b"IEND", b"")
+    )
+
+
+_ICON_PNG = _build_icon_png(180)
+_FAVICON_PNG = _build_icon_png(32)
+
 
 # ── Word lists for friendly session names ──────────────────────────────────────
 
@@ -104,6 +185,8 @@ _LOGIN_PAGE = """\
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>ghostpod</title>
+  <link rel="icon" type="image/png" href="/favicon.ico">
+  <link rel="apple-touch-icon" href="/apple-touch-icon.png">
   <style>
     *{{box-sizing:border-box;margin:0;padding:0}}
     body{{background:#1e1e2e;color:#cdd6f4;font-family:monospace;
@@ -111,7 +194,7 @@ _LOGIN_PAGE = """\
     .card{{background:#181825;border:1px solid #313244;border-radius:8px;
            padding:2rem;width:100%;max-width:360px}}
     h1{{font-size:1.1rem;color:#cba4f7;margin-bottom:1.5rem;letter-spacing:.05em}}
-    h1 span{{color:#6c7086}}
+    h1 span{{color:#89b4fa}}
     label{{display:block;font-size:.75rem;color:#6c7086;margin-bottom:.4rem;
            text-transform:uppercase;letter-spacing:.08em}}
     input{{width:100%;background:#313244;border:1px solid #45475a;border-radius:4px;
@@ -129,7 +212,7 @@ _LOGIN_PAGE = """\
 </head>
 <body>
   <div class="card">
-    <h1>sandbox<span>-</span>terminal</h1>
+    <h1>ghost<span>pod</span></h1>
     {error}
     <form method="post" action="/login">
       <label for="u">username</label>
@@ -147,6 +230,10 @@ _ERROR_BLOCK = '<div class="error">invalid credentials</div>'
 
 def _auth_required() -> bool:
     return bool(ADMIN_USER and ADMIN_PASSWORD_HASH)
+
+
+def _is_https(request: web.Request) -> bool:
+    return request.secure or request.headers.get("X-Forwarded-Proto", "").lower() == "https"
 
 
 def _make_token() -> str:
@@ -192,20 +279,24 @@ def _login_redirect() -> web.Response:
 # ── Network setup ──────────────────────────────────────────────────────────────
 
 def ensure_session_network():
+    client = _get_docker_client()
     try:
-        docker_client.networks.get(SESSION_NETWORK)
+        client.networks.get(SESSION_NETWORK)
         log.info(f"Session network '{SESSION_NETWORK}' already exists")
     except docker.errors.NotFound:
-        docker_client.networks.create(SESSION_NETWORK, driver="bridge")
+        client.networks.create(SESSION_NETWORK, driver="bridge")
         log.info(f"Created session network '{SESSION_NETWORK}'")
 
 
 # ── WebSocket proxy ────────────────────────────────────────────────────────────
 
 async def wait_for_ttyd(ip: str, timeout: float = 30.0) -> bool:
-    deadline = asyncio.get_event_loop().time() + timeout
+    if not ip:
+        return False
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
     async with aiohttp.ClientSession() as session:
-        while asyncio.get_event_loop().time() < deadline:
+        while loop.time() < deadline:
             try:
                 async with session.get(
                     f"http://{ip}:{TTYD_PORT}/",
@@ -213,7 +304,7 @@ async def wait_for_ttyd(ip: str, timeout: float = 30.0) -> bool:
                 ):
                     return True
             except Exception:
-                await asyncio.sleep(0.25)
+                await asyncio.sleep(0.15)
     return False
 
 
@@ -249,7 +340,32 @@ async def proxy_websockets(
 
 # ── Route handlers ─────────────────────────────────────────────────────────────
 
+async def handle_healthz(request: web.Request) -> web.Response:
+    return web.Response(
+        content_type="application/json",
+        text=json.dumps({"ok": True}),
+    )
+
+
+async def handle_favicon(request: web.Request) -> web.Response:
+    return web.Response(
+        body=_FAVICON_PNG,
+        content_type="image/png",
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
+
+
+async def handle_touch_icon(request: web.Request) -> web.Response:
+    return web.Response(
+        body=_ICON_PNG,
+        content_type="image/png",
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
+
+
 async def handle_login_get(request: web.Request) -> web.Response:
+    if not _auth_required():
+        raise web.HTTPFound("/")
     return web.Response(
         content_type="text/html",
         text=_LOGIN_PAGE.format(error=""),
@@ -257,18 +373,21 @@ async def handle_login_get(request: web.Request) -> web.Response:
 
 
 async def handle_login_post(request: web.Request) -> web.Response:
+    if not _auth_required():
+        raise web.HTTPFound("/")
     data = await request.post()
     username = data.get("username", "")
     password = data.get("password", "")
 
-    if username == ADMIN_USER and _check_password(password):
+    if hmac.compare_digest(username, ADMIN_USER) and _check_password(password):
         response = web.HTTPFound("/")
         response.set_cookie(
             SESSION_COOKIE,
             _make_token(),
             max_age=SESSION_TTL,
             httponly=True,
-            samesite="Strict",
+            secure=_is_https(request),
+            samesite="Lax",
         )
         return response
 
@@ -287,6 +406,10 @@ def _issue_persist_cookie(request: web.Request, response: web.StreamResponse) ->
     and calls /token and /ws while GET / never happens. Setting this only on the
     page meant a restored tab arrived with no cookie and got a fresh container,
     which is the exact bug persistence exists to fix.
+
+    Uses SameSite=Lax (not Strict) so tapping a link to ghostpod from another
+    app, bookmark, or dashboard still sends the existing cookie instead of
+    triggering a fresh cookie that abandons the running container.
     """
     if PERSIST_SESSIONS and PERSIST_COOKIE not in request.cookies:
         response.set_cookie(
@@ -294,7 +417,8 @@ def _issue_persist_cookie(request: web.Request, response: web.StreamResponse) ->
             secrets.token_hex(16),
             max_age=60 * 60 * 24 * 365,
             httponly=True,
-            samesite="Strict",
+            secure=_is_https(request),
+            samesite="Lax",
         )
 
 
@@ -302,6 +426,7 @@ async def handle_index(request: web.Request) -> web.FileResponse:
     if not _authenticated(request):
         raise _login_redirect()
     response = web.FileResponse(os.path.join(STATIC_DIR, "index.html"))
+    response.headers["Cache-Control"] = "no-cache"
     _issue_persist_cookie(request, response)
     return response
 
@@ -348,24 +473,38 @@ def _persist_name(request: web.Request) -> str | None:
 
 async def reap_idle_sessions(app: web.Application) -> None:
     """Remove persistent containers that nobody has come back to."""
-    loop = asyncio.get_event_loop()
+    loop = asyncio.get_running_loop()
+    client = _get_docker_client()
     while True:
         await asyncio.sleep(REAP_INTERVAL)
         now = time.time()
         for name, last in list(_last_seen.items()):
-            if name in _active or now - last <= SESSION_IDLE_TIMEOUT:
+            if _active_counts.get(name, 0) > 0 or now - last <= SESSION_IDLE_TIMEOUT:
                 continue
-            idle_min = int((now - last) / 60)
-            try:
-                victim = await loop.run_in_executor(None, lambda: docker_client.containers.get(name))
-                await loop.run_in_executor(None, lambda: victim.remove(force=True))
-                log.info(f"[reaper] Removed {name}, idle {idle_min}m")
-            except docker.errors.NotFound:
-                log.info(f"[reaper] {name} already gone")
-            except Exception as exc:
-                log.warning(f"[reaper] Could not remove {name}: {exc}")
-                continue
-            _last_seen.pop(name, None)
+            lock = _lock_for(name)
+            async with lock:
+                # Re-check under the lock so a concurrent reattach cannot be reaped.
+                current_last = _last_seen.get(name)
+                if current_last is None or _active_counts.get(name, 0) > 0:
+                    continue
+                if time.time() - current_last <= SESSION_IDLE_TIMEOUT:
+                    continue
+                idle_min = int((time.time() - current_last) / 60)
+                try:
+                    victim = await loop.run_in_executor(None, lambda n=name: client.containers.get(n))
+                    await loop.run_in_executor(None, lambda v=victim: v.remove(force=True))
+                    log.info(f"[reaper] Removed {name}, idle {idle_min}m")
+                except docker.errors.NotFound:
+                    log.info(f"[reaper] {name} already gone")
+                except Exception as exc:
+                    log.warning(f"[reaper] Could not remove {name}: {exc}")
+                    continue
+                _last_seen.pop(name, None)
+
+        # Prune idle locks for sessions that no longer exist.
+        for name, lock in list(_session_locks.items()):
+            if name not in _last_seen and name not in _active_counts and not lock.locked():
+                _session_locks.pop(name, None)
 
 
 async def reconcile_sessions(app: web.Application) -> None:
@@ -380,11 +519,12 @@ async def reconcile_sessions(app: web.Application) -> None:
     ever run their teardown. Left alone they linger indefinitely with the session
     SSH identity still mounted.
     """
-    loop = asyncio.get_event_loop()
+    loop = asyncio.get_running_loop()
+    client = _get_docker_client()
     try:
         found = await loop.run_in_executor(
             None,
-            lambda: docker_client.containers.list(all=True, filters={"label": "ghostpod.session"}),
+            lambda: client.containers.list(all=True, filters={"label": "ghostpod.session"}),
         )
     except Exception as exc:
         log.warning(f"Could not list existing sessions: {exc}")
@@ -411,19 +551,44 @@ async def reconcile_sessions(app: web.Application) -> None:
             log.warning(f"[reconcile] Could not remove {c.name}: {exc}")
 
 
+def _container_ip(container) -> str:
+    networks = container.attrs.get("NetworkSettings", {}).get("Networks", {})
+    net = networks.get(SESSION_NETWORK) or {}
+    return net.get("IPAddress", "")
+
+
 async def _get_or_create_container(loop, name: str | None, session_id: str):
     """Reuse this browser's container when persisting, otherwise make a fresh one.
 
-    Returns (container, reused).
+    Returns (container, reused). Caller must hold `_lock_for(name)` when `name` is set.
     """
+    client = _get_docker_client()
     if name:
         try:
-            existing = await loop.run_in_executor(None, lambda: docker_client.containers.get(name))
-            if existing.status != "running":
-                log.info(f"[{session_id}] Restarting held container {name} (was {existing.status})")
-                await loop.run_in_executor(None, existing.start)
-            await loop.run_in_executor(None, existing.reload)
-            return existing, True
+            existing = await loop.run_in_executor(None, lambda: client.containers.get(name))
+            status = existing.status
+            if status == "paused":
+                log.info(f"[{session_id}] Unpausing held container {name}")
+                await loop.run_in_executor(None, existing.unpause)
+            elif status in ("dead", "removing"):
+                log.warning(f"[{session_id}] Removing unhealthy held container {name} (status={status})")
+                await loop.run_in_executor(None, lambda: existing.remove(force=True))
+                existing = None
+            elif status != "running":
+                log.info(f"[{session_id}] Restarting held container {name} (was {status})")
+                try:
+                    await loop.run_in_executor(None, existing.start)
+                except docker.errors.APIError as exc:
+                    log.warning(f"[{session_id}] Could not restart {name}: {exc}; recreating")
+                    await loop.run_in_executor(None, lambda: existing.remove(force=True))
+                    existing = None
+
+            if existing is not None:
+                await loop.run_in_executor(None, existing.reload)
+                if existing.status == "running" and _container_ip(existing):
+                    return existing, True
+                log.warning(f"[{session_id}] Held container {name} has no IP or stopped; recreating")
+                await loop.run_in_executor(None, lambda: existing.remove(force=True))
         except docker.errors.NotFound:
             pass
 
@@ -438,30 +603,38 @@ async def _get_or_create_container(loop, name: str | None, session_id: str):
         labels["ghostpod.persist"] = "1"
         environment["GHOSTPOD_PERSIST"] = "1"
 
-    container = await loop.run_in_executor(
-        None,
-        lambda: docker_client.containers.run(
-            SESSION_IMAGE,
-            detach=True,
-            # A persistent session must survive its own stop, or a VM reboot
-            # would delete the shell it exists to preserve.
-            remove=not name,
-            network=SESSION_NETWORK,
-            name=name or f"{session_name}-{session_id}",
-            hostname=session_name,
-            labels=labels,
-            environment=environment,
-            # security_opt removed — breaks sudo for non-root user
-            cap_drop=["SYS_ADMIN", "NET_ADMIN", "SYS_MODULE", "SYS_RAWIO",
-                       "SYS_BOOT", "SYS_PTRACE", "AUDIT_WRITE", "AUDIT_CONTROL",
-                       "MAC_ADMIN", "MAC_OVERRIDE", "SYSLOG"],
-            mem_limit="512m",
-            memswap_limit="512m",
-            pids_limit=256,
-            volumes=session_volumes,
-        ),
-    )
-    return container, False
+    try:
+        container = await loop.run_in_executor(
+            None,
+            lambda: client.containers.run(
+                SESSION_IMAGE,
+                detach=True,
+                # A persistent session must survive its own stop, or a VM reboot
+                # would delete the shell it exists to preserve.
+                remove=not name,
+                network=SESSION_NETWORK,
+                name=name or f"{session_name}-{session_id}",
+                hostname=session_name,
+                labels=labels,
+                environment=environment,
+                # security_opt removed — breaks sudo for non-root user
+                cap_drop=["SYS_ADMIN", "NET_ADMIN", "SYS_MODULE", "SYS_RAWIO",
+                           "SYS_BOOT", "SYS_PTRACE", "AUDIT_WRITE", "AUDIT_CONTROL",
+                           "MAC_ADMIN", "MAC_OVERRIDE", "SYSLOG"],
+                mem_limit="512m",
+                memswap_limit="512m",
+                pids_limit=256,
+                volumes=session_volumes,
+            ),
+        )
+        return container, False
+    except docker.errors.APIError as exc:
+        if name and exc.status_code == 409:
+            log.info(f"[{session_id}] Concurrent creation for {name}; attaching to existing")
+            existing = await loop.run_in_executor(None, lambda: client.containers.get(name))
+            await loop.run_in_executor(None, existing.reload)
+            return existing, True
+        raise
 
 
 async def handle_ws(request: web.Request) -> web.WebSocketResponse:
@@ -470,7 +643,8 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
 
     session_id = str(uuid.uuid4())[:8]
     container = None
-    loop = asyncio.get_event_loop()
+    attached = False
+    loop = asyncio.get_running_loop()
     persist_name = _persist_name(request) if PERSIST_SESSIONS else None
 
     if persist_name:
@@ -479,22 +653,25 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
     else:
         log.info(f"[{session_id}] New session (ephemeral)")
 
-    ws_browser = web.WebSocketResponse(protocols=["tty"])
+    ws_browser = web.WebSocketResponse(protocols=["tty"], heartbeat=WS_HEARTBEAT)
     await ws_browser.prepare(request)
 
     try:
-        container, reused = await _get_or_create_container(loop, persist_name, session_id)
+        if persist_name:
+            async with _lock_for(persist_name):
+                container, reused = await _get_or_create_container(loop, persist_name, session_id)
+                _active_counts[persist_name] = _active_counts.get(persist_name, 0) + 1
+                attached = True
+        else:
+            container, reused = await _get_or_create_container(loop, None, session_id)
+
         if reused:
             log.info(f"[{session_id}] Reattaching to held session {container.name}")
         else:
             log.info(f"[{session_id}] Container {container.short_id} started as '{container.name}'")
-        if persist_name:
-            _active.add(persist_name)
 
         await loop.run_in_executor(None, container.reload)
-        container_ip = (
-            container.attrs["NetworkSettings"]["Networks"][SESSION_NETWORK]["IPAddress"]
-        )
+        container_ip = _container_ip(container)
         log.info(f"[{session_id}] Container IP: {container_ip}")
 
         ready = await wait_for_ttyd(container_ip)
@@ -507,6 +684,7 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
             async with http_session.ws_connect(
                 f"ws://{container_ip}:{TTYD_PORT}/ws",
                 protocols=["tty"],
+                heartbeat=WS_HEARTBEAT,
             ) as ws_ttyd:
                 log.info(f"[{session_id}] Proxying session")
                 await proxy_websockets(ws_browser, ws_ttyd)
@@ -516,19 +694,29 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
         if not ws_browser.closed:
             await ws_browser.close(code=1011, message=b"Internal server error")
     finally:
-        if persist_name:
+        if persist_name and attached:
             # Leave it running. This is the whole point: the browser went away,
             # the shell did not. The reaper collects it if nobody returns.
-            _active.discard(persist_name)
-            _last_seen[persist_name] = time.time()
-            log.info(f"[{session_id}] Holding {persist_name} for reattach "
-                     f"(reaped after {SESSION_IDLE_TIMEOUT // 60}m idle)")
-        elif container:
+            remaining = _active_counts.get(persist_name, 1) - 1
+            if remaining <= 0:
+                _active_counts.pop(persist_name, None)
+                _last_seen[persist_name] = time.time()
+                log.info(
+                    f"[{session_id}] Holding {persist_name} for reattach "
+                    f"(reaped after {SESSION_IDLE_TIMEOUT // 60}m idle)"
+                )
+            else:
+                _active_counts[persist_name] = remaining
+                log.info(f"[{session_id}] Detached from {persist_name} ({remaining} client(s) still attached)")
+        elif not persist_name and container:
             try:
                 await loop.run_in_executor(None, lambda: container.stop(timeout=3))
                 log.info(f"[{session_id}] Container stopped")
             except Exception:
-                pass
+                try:
+                    await loop.run_in_executor(None, lambda: container.remove(force=True))
+                except Exception:
+                    pass
 
     log.info(f"[{session_id}] Session ended")
     return ws_browser
@@ -546,6 +734,10 @@ async def _on_cleanup(app: web.Application) -> None:
     task = app.get("reaper")
     if task:
         task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
 
 
 def create_app() -> web.Application:
@@ -554,6 +746,10 @@ def create_app() -> web.Application:
     # need collecting whether or not persistence is on.
     app.on_startup.append(_on_startup)
     app.on_cleanup.append(_on_cleanup)
+    app.router.add_get("/healthz", handle_healthz)
+    app.router.add_get("/favicon.ico", handle_favicon)
+    app.router.add_get("/apple-touch-icon.png", handle_touch_icon)
+    app.router.add_get("/apple-touch-icon-precomposed.png", handle_touch_icon)
     app.router.add_get("/login", handle_login_get)
     app.router.add_post("/login", handle_login_post)
     app.router.add_get("/", handle_index)
