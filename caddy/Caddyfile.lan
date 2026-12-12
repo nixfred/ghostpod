@@ -2,6 +2,10 @@
     default_sni {$LAN_HOST}
 }
 
+:80 {
+    redir https://{$LAN_HOST}{uri} permanent
+}
+
 https://{$LAN_HOST} {
     tls internal
     reverse_proxy orchestrator:8080

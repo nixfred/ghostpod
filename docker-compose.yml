@@ -13,7 +13,8 @@ services:
       - LAN_HOST=${LAN_HOST:-localhost}
     restart: unless-stopped
     depends_on:
-      - orchestrator
+      orchestrator:
+        condition: service_healthy
 
   orchestrator:
     build: ./orchestrator

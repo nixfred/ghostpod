@@ -52,8 +52,23 @@ SSH_KEYS_HOST_DIR = os.getenv("SSH_KEYS_HOST_DIR", "").strip()
 # backgrounded tab and closes the WebSocket, which otherwise destroys the shell
 # every time you glance at another app.
 PERSIST_SESSIONS = os.getenv("PERSIST_SESSIONS", "").strip().lower() in ("1", "true", "yes")
+def _parse_idle_timeout() -> int:
+    raw = os.getenv("SESSION_IDLE_TIMEOUT", "").strip()
+    if not raw:
+        return 14400
+    try:
+        val = int(raw)
+    except ValueError:
+        log.warning(f"Invalid SESSION_IDLE_TIMEOUT={raw!r} — defaulting to 14400s")
+        return 14400
+    if val < 60:
+        log.warning(f"SESSION_IDLE_TIMEOUT={val} is too low — clamping to 60s")
+        return 60
+    return val
+
+
 # How long a disconnected session is held before it is reaped, in seconds.
-SESSION_IDLE_TIMEOUT = int(os.getenv("SESSION_IDLE_TIMEOUT") or "14400")  # 4 hours
+SESSION_IDLE_TIMEOUT = _parse_idle_timeout()  # default 4 hours
 PERSIST_COOKIE = "gp_persist"
 REAP_INTERVAL  = 60
 WS_HEARTBEAT   = 30.0
@@ -236,9 +251,38 @@ def _is_https(request: web.Request) -> bool:
     return request.secure or request.headers.get("X-Forwarded-Proto", "").lower() == "https"
 
 
+_LOGIN_WINDOW_SEC = 300
+_LOGIN_MAX_FAILS = 10
+_login_failures: dict[str, list[float]] = {}
+
+
+def _client_ip(request: web.Request) -> str:
+    forwarded = request.headers.get("X-Forwarded-For", "")
+    return forwarded.split(",")[0].strip() or (request.remote or "unknown")
+
+
+def _login_rate_limited(ip: str) -> bool:
+    now = time.monotonic()
+    cutoff = now - _LOGIN_WINDOW_SEC
+    recent = [t for t in _login_failures.get(ip, []) if t > cutoff]
+    if recent:
+        _login_failures[ip] = recent
+    else:
+        _login_failures.pop(ip, None)
+    return len(recent) >= _LOGIN_MAX_FAILS
+
+
+def _record_login_failure(ip: str) -> None:
+    now = time.monotonic()
+    cutoff = now - _LOGIN_WINDOW_SEC
+    recent = [t for t in _login_failures.get(ip, []) if t > cutoff]
+    recent.append(now)
+    _login_failures[ip] = recent
+
+
 def _make_token() -> str:
     payload = base64.urlsafe_b64encode(
-        json.dumps({"exp": time.time() + SESSION_TTL}).encode()
+        json.dumps({"u": ADMIN_USER, "exp": time.time() + SESSION_TTL}).encode()
     ).decode().rstrip("=")
     sig = hmac.new(SECRET_KEY.encode(), payload.encode(), hashlib.sha256).hexdigest()
     return f"{payload}.{sig}"
@@ -254,6 +298,11 @@ def _valid_token(token: str) -> bool:
             return False
         padding = "=" * (-len(payload) % 4)
         data = json.loads(base64.urlsafe_b64decode(payload + padding))
+        if not hmac.compare_digest(
+            str(data.get("u", "")).encode("utf-8"),
+            ADMIN_USER.encode("utf-8"),
+        ):
+            return False
         return data["exp"] > time.time()
     except Exception:
         return False
@@ -301,8 +350,9 @@ async def wait_for_ttyd(ip: str, timeout: float = 30.0) -> bool:
                 async with session.get(
                     f"http://{ip}:{TTYD_PORT}/",
                     timeout=aiohttp.ClientTimeout(total=1.0),
-                ):
-                    return True
+                ) as resp:
+                    if resp.status == 200:
+                        return True
             except Exception:
                 await asyncio.sleep(0.15)
     return False
@@ -375,11 +425,22 @@ async def handle_login_get(request: web.Request) -> web.Response:
 async def handle_login_post(request: web.Request) -> web.Response:
     if not _auth_required():
         raise web.HTTPFound("/")
-    data = await request.post()
-    username = data.get("username", "")
-    password = data.get("password", "")
+    ip = _client_ip(request)
+    if _login_rate_limited(ip):
+        log.warning(f"[auth] Rate limited login attempt from {ip}")
+        return web.Response(
+            content_type="text/html",
+            text=_LOGIN_PAGE.format(error='<div class="error">too many attempts — try again shortly</div>'),
+            status=429,
+        )
 
-    if hmac.compare_digest(username, ADMIN_USER) and _check_password(password):
+    data = await request.post()
+    username = str(data.get("username", ""))
+    password = str(data.get("password", ""))
+
+    user_ok = hmac.compare_digest(username.encode("utf-8"), ADMIN_USER.encode("utf-8"))
+    if user_ok and _check_password(password):
+        _login_failures.pop(ip, None)
         response = web.HTTPFound("/")
         response.set_cookie(
             SESSION_COOKIE,
@@ -391,6 +452,7 @@ async def handle_login_post(request: web.Request) -> web.Response:
         )
         return response
 
+    _record_login_failure(ip)
     return web.Response(
         content_type="text/html",
         text=_LOGIN_PAGE.format(error=_ERROR_BLOCK),
@@ -398,28 +460,29 @@ async def handle_login_post(request: web.Request) -> web.Response:
     )
 
 
+def _set_persist_cookie(request: web.Request, response: web.StreamResponse, value: str) -> None:
+    response.set_cookie(
+        PERSIST_COOKIE,
+        value,
+        max_age=60 * 60 * 24 * 365,
+        httponly=True,
+        secure=_is_https(request),
+        samesite="Lax",
+    )
+
+
 def _issue_persist_cookie(request: web.Request, response: web.StreamResponse) -> None:
     """Give this browser the handle that ties it back to its own held session.
 
-    Issued on both / and /token, because a phone frequently never requests the
-    page again: iOS restores a backgrounded tab from cache, so the page's JS runs
-    and calls /token and /ws while GET / never happens. Setting this only on the
-    page meant a restored tab arrived with no cookie and got a fresh container,
-    which is the exact bug persistence exists to fix.
+    Issued on /, /token, and (if still missing) on the /ws HTTP 101 upgrade,
+    so a single cookie value always owns the persistent container.
 
     Uses SameSite=Lax (not Strict) so tapping a link to ghostpod from another
     app, bookmark, or dashboard still sends the existing cookie instead of
     triggering a fresh cookie that abandons the running container.
     """
     if PERSIST_SESSIONS and PERSIST_COOKIE not in request.cookies:
-        response.set_cookie(
-            PERSIST_COOKIE,
-            secrets.token_hex(16),
-            max_age=60 * 60 * 24 * 365,
-            httponly=True,
-            secure=_is_https(request),
-            samesite="Lax",
-        )
+        _set_persist_cookie(request, response, secrets.token_hex(16))
 
 
 async def handle_index(request: web.Request) -> web.FileResponse:
@@ -445,29 +508,9 @@ async def handle_token(request: web.Request) -> web.Response:
     return response
 
 
-def _persist_name(request: web.Request) -> str | None:
-    """Stable container name for this client, or None if it cannot be identified.
-
-    Prefers the cookie. Falls back to the client address, because a browser can
-    reach /ws with no cookie at all: iOS restores a cached tab whose JS opens the
-    socket, and on the very first connection the Set-Cookie from /token has not
-    necessarily been stored yet. On a tailnet each device has its own stable
-    address, so it identifies a device well enough to hand back the same shell.
-    Two browsers on one device then share a session, which is the right trade
-    against handing someone a new container and losing their work.
-
-    Either value is hashed rather than used directly: both come from the client
-    and both end up in a container name.
-    """
-    raw = request.cookies.get(PERSIST_COOKIE, "")
-    source = "cookie"
-    if not raw:
-        forwarded = request.headers.get("X-Forwarded-For", "")
-        raw = forwarded.split(",")[0].strip() or (request.remote or "")
-        source = "addr"
-    if not raw:
-        return None
-    digest = hashlib.sha256(f"{SECRET_KEY}:{source}:{raw}".encode()).hexdigest()[:16]
+def _persist_name_for_cookie(cookie_val: str) -> str:
+    """Derive a stable Docker container name from the persist cookie value."""
+    digest = hashlib.sha256(f"{SECRET_KEY}:cookie:{cookie_val}".encode()).hexdigest()[:16]
     return f"gp-{digest}"
 
 
@@ -632,12 +675,16 @@ async def _get_or_create_container(loop, name: str | None, session_id: str):
         if name and exc.status_code == 409:
             log.info(f"[{session_id}] Concurrent creation for {name}; attaching to existing")
             existing = await loop.run_in_executor(None, lambda: client.containers.get(name))
+            if existing.status == "paused":
+                await loop.run_in_executor(None, existing.unpause)
+            elif existing.status != "running":
+                await loop.run_in_executor(None, existing.start)
             await loop.run_in_executor(None, existing.reload)
             return existing, True
         raise
 
 
-async def handle_ws(request: web.Request) -> web.WebSocketResponse:
+async def handle_ws(request: web.Request) -> web.StreamResponse:
     if not _authenticated(request):
         raise web.HTTPUnauthorized()
 
@@ -645,16 +692,23 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
     container = None
     attached = False
     loop = asyncio.get_running_loop()
-    persist_name = _persist_name(request) if PERSIST_SESSIONS else None
 
-    if persist_name:
-        how = "cookie" if PERSIST_COOKIE in request.cookies else "client address"
+    persist_name = None
+    minted_cookie = None
+    if PERSIST_SESSIONS:
+        cookie_val = request.cookies.get(PERSIST_COOKIE, "")
+        if not cookie_val:
+            cookie_val = secrets.token_hex(16)
+            minted_cookie = cookie_val
+        persist_name = _persist_name_for_cookie(cookie_val)
+        how = "minted cookie" if minted_cookie else "cookie"
         log.info(f"[{session_id}] New session (identity via {how} -> {persist_name})")
     else:
         log.info(f"[{session_id}] New session (ephemeral)")
 
     ws_browser = web.WebSocketResponse(protocols=["tty"], heartbeat=WS_HEARTBEAT)
-    await ws_browser.prepare(request)
+    if minted_cookie:
+        _set_persist_cookie(request, ws_browser, minted_cookie)
 
     try:
         if persist_name:
@@ -677,8 +731,7 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
         ready = await wait_for_ttyd(container_ip)
         if not ready:
             log.error(f"[{session_id}] ttyd did not become ready in time")
-            await ws_browser.close(code=1011, message=b"Session container failed to start")
-            return ws_browser
+            return web.HTTPServiceUnavailable(text="Session container failed to start")
 
         async with aiohttp.ClientSession() as http_session:
             async with http_session.ws_connect(
@@ -686,28 +739,32 @@ async def handle_ws(request: web.Request) -> web.WebSocketResponse:
                 protocols=["tty"],
                 heartbeat=WS_HEARTBEAT,
             ) as ws_ttyd:
+                await ws_browser.prepare(request)
                 log.info(f"[{session_id}] Proxying session")
                 await proxy_websockets(ws_browser, ws_ttyd)
 
     except Exception as exc:
         log.error(f"[{session_id}] Unhandled error: {exc}", exc_info=True)
-        if not ws_browser.closed:
+        if ws_browser.prepared and not ws_browser.closed:
             await ws_browser.close(code=1011, message=b"Internal server error")
+        elif not ws_browser.prepared:
+            return web.HTTPInternalServerError(text="Internal server error")
     finally:
         if persist_name and attached:
             # Leave it running. This is the whole point: the browser went away,
             # the shell did not. The reaper collects it if nobody returns.
-            remaining = _active_counts.get(persist_name, 1) - 1
-            if remaining <= 0:
-                _active_counts.pop(persist_name, None)
-                _last_seen[persist_name] = time.time()
-                log.info(
-                    f"[{session_id}] Holding {persist_name} for reattach "
-                    f"(reaped after {SESSION_IDLE_TIMEOUT // 60}m idle)"
-                )
-            else:
-                _active_counts[persist_name] = remaining
-                log.info(f"[{session_id}] Detached from {persist_name} ({remaining} client(s) still attached)")
+            async with _lock_for(persist_name):
+                remaining = _active_counts.get(persist_name, 1) - 1
+                if remaining <= 0:
+                    _active_counts.pop(persist_name, None)
+                    _last_seen[persist_name] = time.time()
+                    log.info(
+                        f"[{session_id}] Holding {persist_name} for reattach "
+                        f"(reaped after {SESSION_IDLE_TIMEOUT // 60}m idle)"
+                    )
+                else:
+                    _active_counts[persist_name] = remaining
+                    log.info(f"[{session_id}] Detached from {persist_name} ({remaining} client(s) still attached)")
         elif not persist_name and container:
             try:
                 await loop.run_in_executor(None, lambda: container.stop(timeout=3))
@@ -740,8 +797,18 @@ async def _on_cleanup(app: web.Application) -> None:
             pass
 
 
+@web.middleware
+async def _security_headers(request: web.Request, handler):
+    resp = await handler(request)
+    if not resp.prepared:
+        resp.headers.setdefault("X-Frame-Options", "DENY")
+        resp.headers.setdefault("X-Content-Type-Options", "nosniff")
+        resp.headers.setdefault("Referrer-Policy", "no-referrer")
+    return resp
+
+
 def create_app() -> web.Application:
-    app = web.Application()
+    app = web.Application(middlewares=[_security_headers])
     # Startup reconciliation runs in both modes: orphaned ephemeral containers
     # need collecting whether or not persistence is on.
     app.on_startup.append(_on_startup)
