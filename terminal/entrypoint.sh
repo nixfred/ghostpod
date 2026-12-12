@@ -36,14 +36,25 @@ fi
 # tmux session, with the same scrollback and the same running processes. Without
 # tmux, a reconnect would still land in a brand-new shell even though the
 # container survived.
+# Per-container ttyd credential (optional, passed by orchestrator to prevent
+# cross-session PTY access on the shared Docker bridge). `su - pi` resets the
+# environment so the user's shell never sees TTYD_CREDENTIAL.
+if [ -n "${TTYD_CREDENTIAL:-}" ]; then
+    set -- --credential "$TTYD_CREDENTIAL"
+else
+    set --
+fi
+
 if [ -n "$GHOSTPOD_PERSIST" ]; then
     exec ttyd \
+      "$@" \
       --port 7681 \
       --writable \
       -t rendererType=dom \
       su - pi -c 'export GHOSTPOD_PERSIST=1; exec tmux new-session -A -s main'
 else
     exec ttyd \
+      "$@" \
       --once \
       --port 7681 \
       --writable \

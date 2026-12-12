@@ -17,6 +17,7 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import os
@@ -67,8 +68,24 @@ def _parse_idle_timeout() -> int:
     return val
 
 
+def _parse_max_sessions() -> int:
+    raw = os.getenv("MAX_SESSIONS", "").strip()
+    if not raw:
+        return 20
+    try:
+        val = int(raw)
+    except ValueError:
+        log.warning(f"Invalid MAX_SESSIONS={raw!r} — defaulting to 20")
+        return 20
+    if val < 1:
+        log.warning(f"MAX_SESSIONS={val} is too low — clamping to 1")
+        return 1
+    return val
+
+
 # How long a disconnected session is held before it is reaped, in seconds.
 SESSION_IDLE_TIMEOUT = _parse_idle_timeout()  # default 4 hours
+MAX_SESSIONS = _parse_max_sessions()
 PERSIST_COOKIE = "gp_persist"
 REAP_INTERVAL  = 60
 WS_HEARTBEAT   = 30.0
@@ -79,6 +96,12 @@ WS_HEARTBEAT   = 30.0
 _last_seen: dict[str, float] = {}
 _active_counts: dict[str, int] = {}
 _session_locks: dict[str, asyncio.Lock] = {}
+_container_hostnames: dict[str, str] = {}
+_session_subnets: list[ipaddress.IPv4Network | ipaddress.IPv6Network] = []
+
+
+class TooManySessionsError(RuntimeError):
+    """Raised when active/held session containers hit MAX_SESSIONS."""
 
 ADMIN_USER          = os.getenv("ADMIN_USER", "")
 ADMIN_PASSWORD_HASH = os.getenv("ADMIN_PASSWORD_HASH", "")
@@ -327,19 +350,53 @@ def _login_redirect() -> web.Response:
 
 # ── Network setup ──────────────────────────────────────────────────────────────
 
+def _refresh_session_subnets(network) -> None:
+    """Record the Docker bridge CIDR(s) for SESSION_NETWORK so session containers
+    cannot reach orchestrator:8080 over the shared bridge."""
+    _session_subnets.clear()
+    ipam = (network.attrs or {}).get("IPAM") or {}
+    for cfg in ipam.get("Config") or []:
+        subnet = cfg.get("Subnet")
+        if not subnet:
+            continue
+        try:
+            _session_subnets.append(ipaddress.ip_network(subnet, strict=False))
+        except ValueError:
+            continue
+    if _session_subnets:
+        log.info(f"Session network subnets guarded: {', '.join(str(s) for s in _session_subnets)}")
+
+
 def ensure_session_network():
     client = _get_docker_client()
     try:
-        client.networks.get(SESSION_NETWORK)
+        net = client.networks.get(SESSION_NETWORK)
         log.info(f"Session network '{SESSION_NETWORK}' already exists")
     except docker.errors.NotFound:
-        client.networks.create(SESSION_NETWORK, driver="bridge")
+        net = client.networks.create(SESSION_NETWORK, driver="bridge")
         log.info(f"Created session network '{SESSION_NETWORK}'")
+    _refresh_session_subnets(net)
 
 
 # ── WebSocket proxy ────────────────────────────────────────────────────────────
 
-async def wait_for_ttyd(ip: str, timeout: float = 30.0) -> bool:
+def _container_credential(container) -> aiohttp.BasicAuth | None:
+    """Extract per-container ttyd BasicAuth credential from container env, if set."""
+    env_list = (container.attrs or {}).get("Config", {}).get("Env") or []
+    for entry in env_list:
+        if entry.startswith("TTYD_CREDENTIAL="):
+            val = entry.split("=", 1)[1]
+            if ":" in val:
+                user, pwd = val.split(":", 1)
+                return aiohttp.BasicAuth(user, pwd)
+    return None
+
+
+async def wait_for_ttyd(
+    ip: str,
+    timeout: float = 30.0,
+    auth: aiohttp.BasicAuth | None = None,
+) -> bool:
     if not ip:
         return False
     loop = asyncio.get_running_loop()
@@ -349,6 +406,7 @@ async def wait_for_ttyd(ip: str, timeout: float = 30.0) -> bool:
             try:
                 async with session.get(
                     f"http://{ip}:{TTYD_PORT}/",
+                    auth=auth,
                     timeout=aiohttp.ClientTimeout(total=1.0),
                 ) as resp:
                     if resp.status == 200:
@@ -508,6 +566,68 @@ async def handle_token(request: web.Request) -> web.Response:
     return response
 
 
+async def handle_session_info(request: web.Request) -> web.Response:
+    if not _authenticated(request):
+        raise web.HTTPUnauthorized()
+    pod_name = ""
+    if PERSIST_SESSIONS:
+        cookie_val = request.cookies.get(PERSIST_COOKIE, "")
+        if cookie_val:
+            cname = _persist_name_for_cookie(cookie_val)
+            pod_name = _container_hostnames.get(cname, "")
+            if not pod_name:
+                loop = asyncio.get_running_loop()
+                try:
+                    c = await loop.run_in_executor(None, lambda: _get_docker_client().containers.get(cname))
+                    pod_name = (c.attrs or {}).get("Config", {}).get("Hostname", "") or ""
+                    if pod_name:
+                        _container_hostnames[cname] = pod_name
+                except Exception:
+                    pod_name = ""
+    return web.Response(
+        content_type="application/json",
+        text=json.dumps({
+            "persist": PERSIST_SESSIONS,
+            "name": pod_name,
+            "idle_timeout": SESSION_IDLE_TIMEOUT,
+        }),
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+async def handle_session_reset(request: web.Request) -> web.Response:
+    if not _authenticated(request):
+        raise web.HTTPUnauthorized()
+    recreated = False
+    response = web.Response(
+        content_type="application/json",
+        text=json.dumps({"ok": True, "recreated": False}),
+        headers={"Cache-Control": "no-store"},
+    )
+    if PERSIST_SESSIONS:
+        cookie_val = request.cookies.get(PERSIST_COOKIE, "")
+        if cookie_val:
+            cname = _persist_name_for_cookie(cookie_val)
+            loop = asyncio.get_running_loop()
+            client = _get_docker_client()
+            async with _lock_for(cname):
+                try:
+                    victim = await loop.run_in_executor(None, lambda: client.containers.get(cname))
+                    await loop.run_in_executor(None, lambda: victim.remove(force=True))
+                    log.info(f"[reset] Removed held container {cname} on user request")
+                except docker.errors.NotFound:
+                    pass
+                except Exception as exc:
+                    log.warning(f"[reset] Could not remove {cname}: {exc}")
+                _last_seen.pop(cname, None)
+                _active_counts.pop(cname, None)
+                _container_hostnames.pop(cname, None)
+        _set_persist_cookie(request, response, secrets.token_hex(16))
+        recreated = True
+        response.text = json.dumps({"ok": True, "recreated": recreated})
+    return response
+
+
 def _persist_name_for_cookie(cookie_val: str) -> str:
     """Derive a stable Docker container name from the persist cookie value."""
     digest = hashlib.sha256(f"{SECRET_KEY}:cookie:{cookie_val}".encode()).hexdigest()[:16]
@@ -543,6 +663,7 @@ async def reap_idle_sessions(app: web.Application) -> None:
                     log.warning(f"[reaper] Could not remove {name}: {exc}")
                     continue
                 _last_seen.pop(name, None)
+                _container_hostnames.pop(name, None)
 
         # Prune idle locks for sessions that no longer exist.
         for name, lock in list(_session_locks.items()):
@@ -578,6 +699,9 @@ async def reconcile_sessions(app: web.Application) -> None:
         if c.labels.get("ghostpod.persist") == "1":
             if PERSIST_SESSIONS:
                 _last_seen[c.name] = time.time()
+                hn = (c.attrs or {}).get("Config", {}).get("Hostname", "")
+                if hn:
+                    _container_hostnames[c.name] = hn
                 adopted.append(c.name)
             else:
                 orphans.append(c)  # persistence was turned off; do not strand it
@@ -635,13 +759,23 @@ async def _get_or_create_container(loop, name: str | None, session_id: str):
         except docker.errors.NotFound:
             pass
 
+    existing_sessions = await loop.run_in_executor(
+        None,
+        lambda: client.containers.list(all=True, filters={"label": "ghostpod.session"}),
+    )
+    if len(existing_sessions) >= MAX_SESSIONS:
+        log.warning(f"[{session_id}] Refusing new session: {len(existing_sessions)} >= MAX_SESSIONS ({MAX_SESSIONS})")
+        raise TooManySessionsError(f"Session limit reached ({MAX_SESSIONS})")
+
     session_name = _random_name()
     session_volumes = {}
     if SSH_KEYS_HOST_DIR:
         session_volumes[SSH_KEYS_HOST_DIR] = {"bind": "/tmp/.host-ssh", "mode": "ro"}
 
     labels = {"ghostpod.session": session_id}
-    environment = {}
+    environment = {
+        "TTYD_CREDENTIAL": f"gp:{secrets.token_urlsafe(24)}",
+    }
     if name:
         labels["ghostpod.persist"] = "1"
         environment["GHOSTPOD_PERSIST"] = "1"
@@ -670,6 +804,8 @@ async def _get_or_create_container(loop, name: str | None, session_id: str):
                 volumes=session_volumes,
             ),
         )
+        if name:
+            _container_hostnames[name] = session_name
         return container, False
     except docker.errors.APIError as exc:
         if name and exc.status_code == 409:
@@ -726,9 +862,14 @@ async def handle_ws(request: web.Request) -> web.StreamResponse:
 
         await loop.run_in_executor(None, container.reload)
         container_ip = _container_ip(container)
+        ttyd_auth = _container_credential(container)
+        if persist_name:
+            hn = (container.attrs or {}).get("Config", {}).get("Hostname", "")
+            if hn:
+                _container_hostnames[persist_name] = hn
         log.info(f"[{session_id}] Container IP: {container_ip}")
 
-        ready = await wait_for_ttyd(container_ip)
+        ready = await wait_for_ttyd(container_ip, auth=ttyd_auth)
         if not ready:
             log.error(f"[{session_id}] ttyd did not become ready in time")
             return web.HTTPServiceUnavailable(text="Session container failed to start")
@@ -738,11 +879,16 @@ async def handle_ws(request: web.Request) -> web.StreamResponse:
                 f"ws://{container_ip}:{TTYD_PORT}/ws",
                 protocols=["tty"],
                 heartbeat=WS_HEARTBEAT,
+                auth=ttyd_auth,
             ) as ws_ttyd:
                 await ws_browser.prepare(request)
                 log.info(f"[{session_id}] Proxying session")
                 await proxy_websockets(ws_browser, ws_ttyd)
 
+    except TooManySessionsError as exc:
+        log.warning(f"[{session_id}] {exc}")
+        if not ws_browser.prepared:
+            return web.HTTPServiceUnavailable(text=str(exc))
     except Exception as exc:
         log.error(f"[{session_id}] Unhandled error: {exc}", exc_info=True)
         if ws_browser.prepared and not ws_browser.closed:
@@ -782,6 +928,18 @@ async def handle_ws(request: web.Request) -> web.StreamResponse:
 # ── App factory ────────────────────────────────────────────────────────────────
 
 async def _on_startup(app: web.Application) -> None:
+    loop = asyncio.get_running_loop()
+    client = _get_docker_client()
+    try:
+        await loop.run_in_executor(None, client.ping)
+    except Exception as exc:
+        log.error(f"Docker daemon unreachable at startup: {exc}")
+        raise RuntimeError(f"Docker daemon unreachable: {exc}") from exc
+    try:
+        await loop.run_in_executor(None, lambda: client.images.get(SESSION_IMAGE))
+    except docker.errors.ImageNotFound as exc:
+        log.error(f"Required SESSION_IMAGE '{SESSION_IMAGE}' not found locally")
+        raise RuntimeError(f"Missing SESSION_IMAGE '{SESSION_IMAGE}'") from exc
     await reconcile_sessions(app)
     if PERSIST_SESSIONS:
         app["reaper"] = asyncio.create_task(reap_idle_sessions(app))
@@ -797,6 +955,26 @@ async def _on_cleanup(app: web.Application) -> None:
             pass
 
 
+def _is_session_subnet_peer(remote: str | None) -> bool:
+    if not remote or not _session_subnets:
+        return False
+    try:
+        addr = ipaddress.ip_address(remote)
+    except ValueError:
+        return False
+    if addr.is_loopback:
+        return False
+    return any(addr in net for net in _session_subnets)
+
+
+@web.middleware
+async def _block_session_subnet(request: web.Request, handler):
+    if request.path != "/healthz" and _is_session_subnet_peer(request.remote):
+        log.warning(f"[security] Blocked request from session subnet peer {request.remote} -> {request.path}")
+        raise web.HTTPForbidden(text="Forbidden")
+    return await handler(request)
+
+
 @web.middleware
 async def _security_headers(request: web.Request, handler):
     resp = await handler(request)
@@ -808,7 +986,7 @@ async def _security_headers(request: web.Request, handler):
 
 
 def create_app() -> web.Application:
-    app = web.Application(middlewares=[_security_headers])
+    app = web.Application(middlewares=[_block_session_subnet, _security_headers])
     # Startup reconciliation runs in both modes: orphaned ephemeral containers
     # need collecting whether or not persistence is on.
     app.on_startup.append(_on_startup)
@@ -821,6 +999,8 @@ def create_app() -> web.Application:
     app.router.add_post("/login", handle_login_post)
     app.router.add_get("/", handle_index)
     app.router.add_get("/token", handle_token)
+    app.router.add_get("/api/session", handle_session_info)
+    app.router.add_post("/api/session/reset", handle_session_reset)
     app.router.add_get("/ws", handle_ws)
     return app
 

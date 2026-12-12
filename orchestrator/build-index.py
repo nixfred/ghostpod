@@ -43,21 +43,36 @@ toolbar_css = (
     "#terminal-container{height:calc(var(--app-h) - var(--toolbar-h) - var(--safe-b)) !important}"
     "#toolbar{position:fixed;bottom:var(--kb-offset);left:0;right:0;z-index:9999;"
     "height:calc(var(--toolbar-h) + var(--safe-b));display:flex;align-items:center;"
-    "gap:4px;padding:0 6px var(--safe-b);background:#181825;border-top:1px solid #313244;"
+    "gap:3px;padding:0 5px var(--safe-b);background:#181825;border-top:1px solid #313244;"
     "box-sizing:border-box;touch-action:manipulation}"
-    "#toolbar button{background:#313244;color:#cdd6f4;border:none;padding:6px 10px;"
+    "#toolbar button{background:#313244;color:#cdd6f4;border:none;padding:6px 8px;"
     "border-radius:4px;cursor:pointer;font-size:12px;font-family:monospace;font-weight:600;"
     "flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:clip}"
-    "@media(pointer:coarse){#toolbar button{font-size:13px;padding:8px 2px;border-radius:6px}}"
+    "@media(pointer:coarse){#toolbar button{font-size:12px;padding:8px 1px;border-radius:6px}}"
     "#toolbar button:active{background:#45475a}"
     "#toolbar button.accent,#toolbar button.active{background:#89b4fa;color:#1e1e2e}"
+    "#toolbar button.warn{background:#f9e2af;color:#1e1e2e}"
+    "#pod-badge{display:none;color:#a6adc8;font-family:monospace;font-size:11px;"
+    "padding:4px 8px;background:#1e1e2e;border:1px solid #313244;border-radius:4px;"
+    "white-space:nowrap;flex:0 0 auto;max-width:160px;overflow:hidden;text-overflow:ellipsis}"
+    "@media(min-width:640px){#pod-badge.ready{display:inline-block}}"
+    "#reconnect-bar{position:fixed;top:10px;left:50%;transform:translateX(-50%);z-index:10000;"
+    "display:none;align-items:center;gap:10px;background:#181825;color:#cdd6f4;"
+    "border:1px solid #f38ba8;border-radius:8px;padding:8px 14px;font-family:monospace;"
+    "font-size:12px;box-shadow:0 8px 24px rgba(0,0,0,.45);max-width:92vw}"
+    "#reconnect-bar.show{display:flex}"
+    "#reconnect-bar button{background:#89b4fa;color:#1e1e2e;border:none;border-radius:4px;"
+    "padding:4px 10px;font-family:monospace;font-size:12px;font-weight:700;cursor:pointer}"
     # Sel button only shown on touch devices
     "#sel-btn{display:none}"
     "@media(pointer:coarse){#sel-btn{display:block}}"
 )
 
 toolbar_html = (
+    '<div id="reconnect-bar"><span id="reconnect-msg">Disconnected</span>'
+    '<button type="button" onclick="reconnectNow()">Reconnect</button></div>'
     '<div id="toolbar" onmousedown="event.preventDefault()">'
+    '<span id="pod-badge" title="Active ghostpod container"></span>'
     '<button id="ctrl-btn" type="button" onclick="toggleCtrl()">Ctrl</button>'
     '<button type="button" onclick="sendKey(\'\\x1b\')">Esc</button>'
     '<button type="button" onclick="sendKey(\'\\x09\')">Tab</button>'
@@ -66,7 +81,9 @@ toolbar_html = (
     '<button type="button" onclick="sendKey(\'\\x1b[D\')">←</button>'
     '<button type="button" onclick="sendKey(\'\\x1b[C\')">→</button>'
     '<button id="sel-btn" type="button" onclick="toggleSel()">Sel</button>'
+    '<button id="paste-btn" type="button" onclick="pasteClip()" title="Paste from clipboard">Pst</button>'
     '<button type="button" onclick="resetTerm()" title="Reset and redraw terminal">Rst</button>'
+    '<button id="new-btn" type="button" onclick="newSession()" title="Start a fresh session container">New</button>'
     "</div>"
 )
 
@@ -86,6 +103,95 @@ toolbar_js = (
     "window.term._core.coreService.triggerDataEvent('\\x0c');"
     "window.term.focus()"
     "}"
+
+    # Flash a toolbar button briefly to confirm action
+    "function _flashBtn(id,bg){"
+    "var b=document.getElementById(id);if(!b)return;"
+    'b.style.background=bg;b.style.color="#1e1e2e";'
+    'setTimeout(function(){b.style.background="";b.style.color="";},550)'
+    "}"
+
+    # Paste clipboard text directly into PTY (works cleanly on iOS user gesture)
+    "function pasteClip(){"
+    "if(!navigator.clipboard||!navigator.clipboard.readText){_flashBtn('paste-btn','#f38ba8');return}"
+    "navigator.clipboard.readText().then(function(t){"
+    "if(t){sendKey(t);_flashBtn('paste-btn','#a6e3a1')}"
+    "else{_flashBtn('paste-btn','#f9e2af')}"
+    "}).catch(function(){_flashBtn('paste-btn','#f38ba8')})"
+    "}"
+
+    # Double-tap New Session button (drops gp_persist container and reloads fresh)
+    "var _newArm=null;"
+    "function newSession(){"
+    'var b=document.getElementById("new-btn");'
+    "if(!_newArm){"
+    'b.classList.add("warn");b.textContent="New?";'
+    "_newArm=setTimeout(function(){"
+    '_newArm=null;b.classList.remove("warn");b.textContent="New";'
+    "},3000);"
+    "return"
+    "}"
+    "clearTimeout(_newArm);_newArm=null;"
+    "window.__gpIntentionalReset=true;"
+    'b.textContent="...";'
+    'fetch("/api/session/reset",{method:"POST",credentials:"same-origin"})'
+    ".finally(function(){window.location.reload()})"
+    "}"
+
+    # Fetch and display the active pod hostname in the toolbar badge
+    "function _refreshPodBadge(){"
+    'fetch("/api/session",{credentials:"same-origin",cache:"no-store"})'
+    ".then(function(r){return r.ok?r.json():null})"
+    ".then(function(d){"
+    "if(!d||!d.name)return;"
+    'var el=document.getElementById("pod-badge");'
+    "if(!el)return;"
+    "el.textContent=d.name;"
+    'el.classList.add("ready");'
+    'document.title=d.name+" - ghostpod";'
+    "}).catch(function(){})"
+    "}"
+
+    # Auto-reconnect banner + exponential backoff when /ws drops unexpectedly
+    "var _rcTimer=null,_rcCountTimer=null,_rcDelay=1500;"
+    "function _hideReconnect(){"
+    "clearTimeout(_rcTimer);clearInterval(_rcCountTimer);_rcTimer=null;_rcCountTimer=null;_rcDelay=1500;"
+    'var bar=document.getElementById("reconnect-bar");if(bar)bar.classList.remove("show");'
+    "}"
+    "function reconnectNow(){"
+    "clearTimeout(_rcTimer);clearInterval(_rcCountTimer);"
+    'var msg=document.getElementById("reconnect-msg");if(msg)msg.textContent="Reconnecting...";'
+    'fetch("/healthz",{cache:"no-store"}).then(function(r){'
+    "if(r.ok){window.location.reload()}else{_scheduleReconnect()}"
+    "}).catch(function(){_scheduleReconnect()})"
+    "}"
+    "function _scheduleReconnect(){"
+    "if(window.__gpIntentionalReset)return;"
+    'var bar=document.getElementById("reconnect-bar");'
+    'var msg=document.getElementById("reconnect-msg");'
+    "if(bar)bar.classList.add('show');"
+    "var sec=Math.max(1,Math.round(_rcDelay/1000));"
+    "var left=sec;"
+    "if(msg)msg.textContent='Disconnected - reconnecting in '+left+'s';"
+    "clearInterval(_rcCountTimer);"
+    "_rcCountTimer=setInterval(function(){"
+    "left=Math.max(0,left-1);"
+    "if(msg&&left>0)msg.textContent='Disconnected - reconnecting in '+left+'s';"
+    "},1000);"
+    "clearTimeout(_rcTimer);"
+    "_rcTimer=setTimeout(reconnectNow,_rcDelay);"
+    "_rcDelay=Math.min(10000,Math.round(_rcDelay*1.7));"
+    "}"
+    "window.__gpOnWsOpen=function(){_hideReconnect();setTimeout(_refreshPodBadge,400);};"
+    "window.__gpOnWsClose=function(){_scheduleReconnect();};"
+    'window.addEventListener("online",function(){'
+    'var bar=document.getElementById("reconnect-bar");'
+    'if(bar&&bar.classList.contains("show"))reconnectNow();'
+    "});"
+    'document.addEventListener("visibilitychange",function(){'
+    'if(!document.hidden){var bar=document.getElementById("reconnect-bar");'
+    'if(bar&&bar.classList.contains("show"))reconnectNow();}'
+    "});"
 
     # Sticky Ctrl modifier — tap Ctrl (turns blue), then tap any key to send Ctrl+key
     "var _ctrlPending=false;"
@@ -241,9 +347,32 @@ else:
 
 html = re.sub(r"<title>.*?</title>", "<title>ghostpod</title>", html, count=1, flags=re.IGNORECASE)
 
+ws_hook = (
+    "<script>(function(){"
+    "var OrigWS=window.WebSocket;"
+    "if(!OrigWS)return;"
+    "function WrappedWS(url,protocols){"
+    "var ws=protocols!==undefined?new OrigWS(url,protocols):new OrigWS(url);"
+    'if(typeof url==="string"&&url.indexOf("/ws")!==-1){'
+    'ws.addEventListener("open",function(){if(window.__gpOnWsOpen)window.__gpOnWsOpen()});'
+    'ws.addEventListener("close",function(){if(window.__gpOnWsClose)window.__gpOnWsClose()});'
+    "}"
+    "return ws"
+    "}"
+    "WrappedWS.prototype=OrigWS.prototype;"
+    "WrappedWS.CONNECTING=OrigWS.CONNECTING;"
+    "WrappedWS.OPEN=OrigWS.OPEN;"
+    "WrappedWS.CLOSING=OrigWS.CLOSING;"
+    "WrappedWS.CLOSED=OrigWS.CLOSED;"
+    "window.WebSocket=WrappedWS;"
+    "})();</script>"
+)
+
 apple_icon = '<link rel="apple-touch-icon" href="/apple-touch-icon.png">'
 if "apple-touch-icon" not in html:
-    html = html.replace("</head>", apple_icon + "</head>", 1)
+    html = html.replace("</head>", apple_icon + ws_hook + "</head>", 1)
+else:
+    html = html.replace("</head>", ws_hook + "</head>", 1)
 
 html = html.replace("</style>", toolbar_css + "</style>", 1)
 html = html.replace("</body>", toolbar_html + toolbar_js + "</body>", 1)
